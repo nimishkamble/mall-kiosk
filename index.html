@@ -78,6 +78,7 @@
   #vrButton:disabled { background: #4a5260; cursor: default; font-size: 14px; }
   #hint { position: fixed; bottom: 10px; left: 12px; color: #1d2a3a; font-size: 12px; opacity: .75; }
 </style>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Albert+Sans:wght@300;500;700&family=Varela+Round&display=swap" rel="stylesheet">
 </head>
 <body>
 
@@ -5629,40 +5630,70 @@ function setupVR(App) {
   }
   function hideLift() { lp.mesh.visible = false; liftShown = false; }
 
-  // ---- kiosk menu (Smart View store picker) ----
-  const kp = makeCanvasMesh(0.8, 1.0, 576, 720);
+  // ---- kiosk menu (Smart View store picker) — drawn to match the web kiosk UI (MallKiosk_UI): same 1920x1080 layout, palette and fonts ----
+  const kp = makeCanvasMesh(1.6, 0.9, 1920, 1080);
   kp.mesh.visible = false; scene.add(kp.mesh);
   (App.svHide = App.svHide || []).push(hud.mesh, lp.mesh, kp.mesh);
   let kBtns = [], kView = 'cats', kCat = null, kHover = null, kShown = false, kVer = -1, kAskT = 0;
+  const KC = { black: '#000000', white: '#FFFFFF', g1: '#F3F4F6', g2: '#E5E7EB', g3: '#9CA3AF', g4: '#4B5563', g5: '#1F2937' };   // web kiosk brand colours
+  const KSERIF = '"Varela Round", "Trebuchet MS", sans-serif', KSANS = '"Albert Sans", Arial, sans-serif';
+  const KCATS = ['Clothing', 'Electronics', 'Beauty', 'Jewellery', 'Footwear', 'Home & Lifestyle', 'Food & Dining'];   // same order as the web map screen
+  try { ['700 40px "Varela Round"', '700 30px "Albert Sans"', '500 30px "Albert Sans"'].forEach(f => document.fonts.load(f).then(() => { kVer = -1; })); } catch (e) {}
+  const kKey = () => App.kvr.ver() + (App.kvr.stores() ? 1000 : 0) + new Date().getMinutes() * 100000;
   function drawKvr() {
-    const g = kp.g, st = App.kvr.stores(); g.clearRect(0, 0, 576, 720); kBtns = [];
-    g.fillStyle = 'rgba(15,20,30,0.93)'; g.beginPath(); g.roundRect(0, 0, 576, 720, 36); g.fill();
-    g.fillStyle = '#7fe0b5'; g.font = 'bold 30px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('SMART VIEW', 288, 38);
-    g.fillStyle = '#fff'; g.font = 'bold 40px sans-serif'; g.fillText(kView === 'cats' ? 'Where do you want to go?' : kCat, 288, 92, 520);
-    const btn = (label, y, act, key) => {
-      const hot = kHover && kHover.key === key; kBtns.push({ x: 30, y, w: 516, h: 70, act, key });
-      g.fillStyle = hot ? '#2f7de1' : '#243042'; g.beginPath(); g.roundRect(30, y, 516, 70, 18); g.fill();
-      g.fillStyle = '#fff'; g.font = '34px sans-serif'; g.fillText(label, 288, y + 37, 480);
-    };
-    if (!st) { g.fillStyle = '#c9d6e6'; g.font = '34px sans-serif'; g.fillText('Starting the kiosk…', 288, 300); }
-    else if (kView === 'cats') {
-      [...new Set(st.map(s => s.cat))].forEach((c, i) => btn(c, 130 + i * 80, () => { kView = 'stores'; kCat = c; kHover = null; kVer = -1; }, 'c' + c));
+    const g = kp.g, st = App.kvr.stores(); g.clearRect(0, 0, 1920, 1080); kBtns = [];
+    const rr = (x, y, w, h, r, fill, stroke, lw) => { g.beginPath(); g.roundRect(x, y, w, h, r); if (fill) { g.fillStyle = fill; g.fill(); } if (stroke) { g.strokeStyle = stroke; g.lineWidth = lw || 2; g.stroke(); } };
+    const txt = (t, x, y, font, col, al, mw) => { g.font = font; g.fillStyle = col; g.textAlign = al || 'left'; g.textBaseline = 'middle'; mw ? g.fillText(t, x, y, mw) : g.fillText(t, x, y); };
+    g.save(); g.beginPath(); g.roundRect(0, 0, 1920, 1080, 14); g.clip();
+    g.fillStyle = KC.g1; g.fillRect(0, 0, 1920, 1080);
+    // top bar (web: TopBar) — black, brand name, clock, LANGUAGE / CALL MALL EXECUTIVE / FEEDBACK pills
+    g.fillStyle = KC.black; g.fillRect(0, 0, 1920, 120); g.fillStyle = KC.g5; g.fillRect(0, 119, 1920, 1);
+    txt('PHOENIX PALLADIUM', 64, 60, `bold 36px ${KSERIF}`, KC.white);
+    try { g.letterSpacing = '0px'; } catch (e) {}
+    g.fillStyle = KC.g4; g.fillRect(572, 36, 2, 48);
+    txt(new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }), 604, 60, `300 30px ${KSANS}`, KC.g3);
+    const pill = (label, xr, w, dark) => { rr(xr - w, 28, w, 64, 32, dark ? KC.black : KC.white, dark ? KC.white : null, 3); txt(label, xr - w / 2, 60, `bold 24px ${KSANS}`, dark ? KC.white : KC.black, 'center', w - 36); };
+    pill('FEEDBACK', 1856, 210, false); pill('CALL MALL EXECUTIVE', 1626, 380, true); pill('LANGUAGE', 1226, 210, false);
+    // nav bar (web: NavigationBar) — white, BACK + HOME pills, centred serif title
+    g.fillStyle = KC.white; g.fillRect(0, 120, 1920, 100); g.fillStyle = KC.g2; g.fillRect(0, 219, 1920, 1);
+    const nav = (label, x, w, key, act) => { const hot = kHover && kHover.key === key; kBtns.push({ x, y: 135, w, h: 70, act, key });
+      rr(x, 135, w, 70, 35, hot ? KC.g2 : KC.g1, KC.g2, 2); txt(label, x + w / 2, 171, `bold 28px ${KSANS}`, KC.black, 'center'); };
+    const toCats = () => { kView = 'cats'; kHover = null; kVer = -1; };
+    nav('‹  BACK', 64, 190, 'navback', () => { if (kView === 'cats') App.kvr.close(); else toCats(); });
+    nav('HOME', 274, 170, 'navhome', () => App.kvr.close());
+    txt(kView === 'cats' ? 'EXPLORE THE MALL' : 'STORE DIRECTORY', 960, 170, `bold 36px ${KSERIF}`, KC.black, 'center');
+    // content
+    if (!st) { txt('Starting the kiosk…', 960, 620, `500 40px ${KSANS}`, KC.g4, 'center'); g.restore(); kp.tex.needsUpdate = true; return; }
+    if (kView === 'cats') {
+      txt('SELECT A CATEGORY', 64, 300, `bold 48px ${KSERIF}`, KC.black);
+      const have = new Set(st.map(x => x.cat)), cats = KCATS.filter(c => have.has(c)).concat([...have].filter(c => !KCATS.includes(c)));
+      const cw = 570, ch = 170, gap = 40;
+      cats.forEach((c, i) => { const x = 64 + (i % 3) * (cw + gap), y = 360 + Math.floor(i / 3) * (ch + gap), hot = kHover && kHover.key === 'c' + c;
+        kBtns.push({ x, y, w: cw, h: ch, act: () => { kView = 'stores'; kCat = c; kHover = null; kVer = -1; }, key: 'c' + c });
+        rr(x, y, cw, ch, 24, hot ? KC.white : KC.black, KC.black, 4); txt(c, x + cw / 2, y + ch / 2, `bold 40px ${KSANS}`, hot ? KC.black : KC.white, 'center', cw - 40); });
     } else {
-      st.filter(s => s.cat === kCat).forEach((s, i) => btn(`${s.name}  ·  ${s.floor} ${s.number}`, 130 + i * 80, () => App.kvr.pick(s.id), 's' + s.id));
-      btn('‹ Back', 130 + 6 * 80 + 10, () => { kView = 'cats'; kHover = null; kVer = -1; }, 'back');
+      txt(kCat.toUpperCase() + ' STORES', 64, 285, `bold 48px ${KSERIF}`, KC.black);
+      const list = st.filter(x => x.cat === kCat), cw = 570, ch = 300, gap = 40;
+      list.forEach((s2, i) => { const x = 64 + (i % 3) * (cw + gap), y = 340 + Math.floor(i / 3) * (ch + gap), hot = kHover && kHover.key === 's' + s2.id;
+        rr(x, y, cw, ch, 24, KC.white, KC.g2, 2);
+        txt(s2.name, x + 40, y + 62, `bold 44px ${KSERIF}`, KC.black, 'left', cw - 80);
+        txt(`${s2.floor} — Store ${s2.number}`, x + 40, y + 124, `500 30px ${KSANS}`, KC.g4, 'left', cw - 80);
+        const bx = x + 40, by = y + ch - 40 - 84, bw = cw - 80;
+        kBtns.push({ x: bx, y: by, w: bw, h: 84, act: () => App.kvr.pick(s2.id), key: 's' + s2.id });
+        rr(bx, by, bw, 84, 42, hot ? KC.white : KC.black, KC.black, 4); txt('SMART VIEW', bx + bw / 2, by + 42, `bold 30px ${KSANS}`, hot ? KC.black : KC.white, 'center'); });
     }
-    kp.tex.needsUpdate = true;
+    g.restore(); kp.tex.needsUpdate = true;
   }
   function kvrPointed(slot) {
     tmpM.identity().extractRotation(slot.ctrl.matrixWorld);
     ray.ray.origin.setFromMatrixPosition(slot.ctrl.matrixWorld); ray.ray.direction.set(0, 0, -1).applyMatrix4(tmpM);
     const hit = ray.intersectObject(kp.mesh, false)[0]; if (!hit || !hit.uv) return null;
-    const x = hit.uv.x * 576, y = (1 - hit.uv.y) * 720;
+    const x = hit.uv.x * 1920, y = (1 - hit.uv.y) * 1080;
     return kBtns.find(b => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || null;
   }
   function showKvr() {
     cam.getWorldPosition(v1); cam.getWorldDirection(v2); v2.y = 0; v2.normalize();
-    kp.mesh.position.set(v1.x + v2.x * 1.1, v1.y - 0.1, v1.z + v2.z * 1.1); kp.mesh.lookAt(v1.x, kp.mesh.position.y, v1.z); kp.mesh.updateMatrixWorld(true);
+    kp.mesh.position.set(v1.x + v2.x * 1.4, v1.y - 0.05, v1.z + v2.z * 1.4); kp.mesh.lookAt(v1.x, kp.mesh.position.y, v1.z); kp.mesh.updateMatrixWorld(true);
     kView = 'cats'; kCat = null; kHover = null; kVer = -1; kp.mesh.visible = true; kShown = true;
   }
   function hideKvr() { kp.mesh.visible = false; kShown = false; }
@@ -5710,7 +5741,7 @@ function setupVR(App) {
       if (!kShown) showKvr();
       const st = App.kvr.stores(); if (!st && performance.now() - kAskT > 1000) { kAskT = performance.now(); App.kvr.ask(); }
       if ((kHoverNow && kHoverNow.key) !== (kHover && kHover.key)) { kHover = kHoverNow; kVer = -1; }
-      if (kVer !== App.kvr.ver() + (st ? 1000 : 0)) { kVer = App.kvr.ver() + (st ? 1000 : 0); drawKvr(); }
+      if (kVer !== kKey()) { kVer = kKey(); drawKvr(); }
       if (kCancel) App.kvr.close(); else if (kPick) { kPick.act(); }
     } else if (kShown) hideKvr();
     if (App.state === 'lift') {
