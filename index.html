@@ -4509,7 +4509,7 @@ function setupPlayer(App) {
   App.playerApi = { update, interact, chooseLift, closeLift, liftNear, kioskNear, P };
   App.smart = { advance: svAdvance, exit: () => exitSmart('back'), hud: () => SV.hudVR, turn: v => { SV.turnIn = v; } };
   App.svRender = svRenderRT;
-  App.kvr = { stores: () => vrStores, ver: () => vrVer, ask: kvrAsk, pick: kvrPick, close: closeVrKiosk };   // also handy for later stages / tests
+  App.kvr = { stores: () => vrStores, ver: () => vrVer, ask: kvrAsk, pick: kvrPick, close: closeVrKiosk, frame: () => kioskFrame, ready: () => kioskReady };   // also handy for later stages / tests
   setState('menu');
 }
 
@@ -5693,10 +5693,152 @@ function setupVR(App) {
   }
   function showKvr() {
     cam.getWorldPosition(v1); cam.getWorldDirection(v2); v2.y = 0; v2.normalize();
-    kp.mesh.position.set(v1.x + v2.x * 1.4, v1.y - 0.05, v1.z + v2.z * 1.4); kp.mesh.lookAt(v1.x, kp.mesh.position.y, v1.z); kp.mesh.updateMatrixWorld(true);
+    kp.mesh.position.set(v1.x + v2.x * 1.5, v1.y - 0.05, v1.z + v2.z * 1.5); kp.mesh.lookAt(v1.x, kp.mesh.position.y, v1.z); kp.mesh.updateMatrixWorld(true);
     kView = 'cats'; kCat = null; kHover = null; kVer = -1; kp.mesh.visible = true; kShown = true;
+    KM.dirty = true; KM.drag = null; if (KM.ok && !KM.painted) kmLoading();
   }
-  function hideKvr() { kp.mesh.visible = false; kShown = false; }
+  function hideKvr() { kp.mesh.visible = false; kShown = false; KM.drag = null; kmCursor.visible = false; }
+
+  // ---- kiosk panel = LIVE MIRROR of the real kiosk UI (the very same 1920x1080 page the desktop overlay shows) ----
+  // A headset session cannot show page DOM, so the real UI (the hidden iframe, still running normally) is rasterised into this panel's texture:
+  // its DOM is serialised (CSS, fonts, icons and images inlined) into an SVG <foreignObject> and drawn onto the canvas.
+  // The controller ray + trigger are forwarded to the real page as pointer / click events and the right stick scrolls it,
+  // so every screen, language, button and map behaves exactly as on the desktop. If the browser refuses to rasterise (tainted canvas etc.)
+  // the old simplified menu above is used as a safety net (KM.ok = false).
+  const KM = { ok: true, busy: false, dirty: true, last: 0, doc: null, obs: null, fails: 0, checks: 0, warm: false, cssP: null, imgs: new Map(), cur: null, seen: -1, f: 0, drag: null, painted: false };
+  kp.mesh.scale.setScalar(1.25);                                           // 2.0 m x 1.125 m: the 1920x1080 UI stays legible in the headset
+  try { kp.tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy()); } catch (e) {}
+  const kmCursor = new THREE.Group();
+  { const dot = new THREE.Mesh(new THREE.CircleGeometry(0.011, 24), new THREE.MeshBasicMaterial({ color: 0x000000, depthTest: false, transparent: true, fog: false }));
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.011, 0.017, 32), new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true, fog: false }));
+    dot.renderOrder = ring.renderOrder = 1000; kmCursor.add(dot, ring); kmCursor.visible = false; kp.mesh.add(kmCursor); }
+
+  const KM_BLANK = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  const kmB64 = blob => new Promise(res => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => res(null); r.readAsDataURL(blob); });
+  const kmFetchData = url => { let p = KM.imgs.get(url); if (!p) { p = fetch(url, { mode: 'cors', credentials: 'omit' }).then(r => r.ok ? r.blob() : Promise.reject(new Error('http'))).then(kmB64).catch(() => null); KM.imgs.set(url, p); } return p; };
+
+  // The kiosk's web fonts + icon font as self-contained CSS (an SVG image cannot load anything from the network).
+  async function kmFontCss(doc) {
+    const FF = /(?:\/\*\s*([\w-]+)\s*\*\/\s*)?@font-face\s*\{[^}]*\}/g;
+    const inline = async (ff, href) => {
+      const urls = [...new Set([...ff.matchAll(/url\(\s*['"]?([^'")]+?)['"]?\s*\)/g)].map(m => m[1]))];
+      for (const u of urls) { if (/^data:/.test(u)) continue; const d = await kmFetchData(new URL(u, href).href); if (d) ff = ff.split(u).join(d); }
+      return ff;
+    };
+    let out = '';
+    for (const l of doc.querySelectorAll('link[rel="stylesheet"]')) {
+      const href = l.href, google = /fonts\.googleapis\.com/.test(href);
+      let css; try { css = await (await fetch(href, { mode: 'cors', credentials: 'omit' })).text(); } catch (e) { continue; }
+      const keep = [];
+      for (const m of css.matchAll(FF)) {          // Latin + Devanagari (Hindi / Marathi) for the text fonts, solid + regular for the icons
+        const ok = google ? (m[1] === 'latin' || m[1] === 'devanagari') : /fa-(solid-900|regular-400)\.woff2/.test(m[0]);
+        if (ok) keep.push(await inline(m[0].replace(/,\s*url\([^)]*\.ttf\)\s*format\(["']?truetype["']?\)/g, ''), href));
+      }
+      out += keep.join('\n') + (google ? '' : '\n' + css.replace(FF, '')) + '\n';
+    }
+    return out;
+  }
+  // Re-render whenever the real page changes (React updates, map pan / zoom, scrolling, language change ...)
+  function kmWatch(doc) {
+    if (KM.doc === doc) return;
+    try { if (KM.obs) KM.obs.disconnect(); } catch (e) {}
+    KM.doc = doc; KM.dirty = true;
+    try { KM.obs = new doc.defaultView.MutationObserver(() => { KM.dirty = true; }); KM.obs.observe(doc.documentElement, { subtree: true, childList: true, attributes: true, characterData: true }); } catch (e) {}
+    doc.addEventListener('scroll', () => { KM.dirty = true; }, true);
+  }
+  // Snapshot of the live kiosk page as an <img> (null while the page is still compiling)
+  async function kmRaster() {
+    const fr = App.kvr.frame(); let doc;
+    try { doc = fr.contentDocument; } catch (e) { return null; }
+    const rootEl = doc && doc.getElementById('root');
+    if (!rootEl || !rootEl.firstChild) return null;
+    kmWatch(doc);
+    if (!KM.cssP) KM.cssP = kmFontCss(doc).catch(() => '');
+    const css = await KM.cssP;
+    const live = doc.documentElement, all = live.querySelectorAll('*'), scrolls = [];
+    all.forEach((el, i) => { if (el.scrollTop > 0) scrolls.push([i, el.scrollTop]); });            // scroll offsets live in properties, not in the markup
+    const clone = live.cloneNode(true), cl = clone.querySelectorAll('*');
+    scrolls.forEach(([i, st]) => { const el = cl[i]; if (!el) return; const w = doc.createElement('div'); w.style.cssText = 'transform:translateY(' + (-st) + 'px)'; while (el.firstChild) w.appendChild(el.firstChild); el.appendChild(w); el.style.overflow = 'hidden'; });
+    await Promise.all([...clone.querySelectorAll('img')].map(async im => {
+      const src = im.getAttribute('src') || ''; if (!/^https?:/i.test(src)) return;
+      im.setAttribute('src', (await kmFetchData(src)) || KM_BLANK); im.removeAttribute('srcset'); im.removeAttribute('loading');
+    }));
+    clone.querySelectorAll('script,link,noscript,meta,base,title').forEach(n => n.remove());
+    const head = clone.querySelector('head') || clone.insertBefore(doc.createElement('head'), clone.firstChild);
+    const st = doc.createElement('style'); st.textContent = css + '\nhtml,body{animation:none!important;transition:none!important}'; head.appendChild(st);
+    clone.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml'); clone.style.width = '1920px'; clone.style.height = '1080px';
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080"><foreignObject x="0" y="0" width="1920" height="1080">' + new XMLSerializer().serializeToString(clone) + '</foreignObject></svg>';
+    const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' })), img = new Image();
+    await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error('svg image')); img.src = url; });
+    try { if (img.decode) await img.decode(); } catch (e) {}
+    return { img, url };
+  }
+  function kmLoading() {
+    const g = kp.g; g.save(); g.clearRect(0, 0, 1920, 1080); g.beginPath(); g.roundRect(0, 0, 1920, 1080, 14); g.clip();
+    g.fillStyle = '#000'; g.fillRect(0, 0, 1920, 1080); g.fillStyle = '#fff'; g.font = `bold 64px ${KSERIF}`; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText('PHOENIX PALLADIUM', 960, 500); g.fillStyle = KC.g3; g.font = `500 34px ${KSANS}`; g.fillText('Starting the kiosk…', 960, 580); g.restore(); kp.tex.needsUpdate = true;
+  }
+  async function kmRefresh() {
+    KM.busy = true; KM.dirty = false;
+    try {
+      let r = await kmRaster(); if (!r) { KM.dirty = true; return; }
+      if (!KM.warm) { KM.warm = true; URL.revokeObjectURL(r.url); r = await kmRaster(); if (!r) { KM.dirty = true; return; } }   // first render only warms the inlined fonts up
+      const g = kp.g; g.save(); g.clearRect(0, 0, 1920, 1080); g.beginPath(); g.roundRect(0, 0, 1920, 1080, 14); g.clip(); g.drawImage(r.img, 0, 0, 1920, 1080); g.restore(); URL.revokeObjectURL(r.url);
+      if (KM.checks < 3) {                                                  // sanity: a tainted or empty canvas means this browser cannot mirror the page
+        KM.checks++; let live = false;
+        for (const [x, y] of [[960, 540], [300, 300], [1600, 800], [200, 900]]) { if (g.getImageData(x, y, 1, 1).data[3] > 0) { live = true; break; } }
+        if (!live) throw new Error('blank');
+      }
+      kp.tex.needsUpdate = true; KM.fails = 0; KM.painted = true;
+    } catch (e) {
+      KM.fails++; KM.dirty = true;
+      if (KM.fails >= 3) { KM.ok = false; kVer = -1; try { console.warn('VR kiosk mirror unavailable, using the simplified menu:', e); } catch (_) {} }
+    } finally { KM.last = performance.now(); KM.busy = false; }
+  }
+  // controller ray -> pixel on the real 1920x1080 page
+  function kmHit(slot) {
+    tmpM.identity().extractRotation(slot.ctrl.matrixWorld);
+    ray.ray.origin.setFromMatrixPosition(slot.ctrl.matrixWorld); ray.ray.direction.set(0, 0, -1).applyMatrix4(tmpM);
+    const hit = ray.intersectObject(kp.mesh, false)[0]; if (!hit || !hit.uv) return null;
+    return { x: hit.uv.x * 1920, y: (1 - hit.uv.y) * 1080 };
+  }
+  // forward a pointer / mouse event to the real page
+  function kmFire(type, x, y, buttons, target) {
+    let doc, win; try { const fr = App.kvr.frame(); doc = fr.contentDocument; win = fr.contentWindow; } catch (e) { return null; }
+    const el = target || doc.elementFromPoint(x, y); if (!el) return null;
+    const init = { bubbles: true, cancelable: true, composed: true, view: win, clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons, detail: type === 'click' ? 1 : 0 };
+    try { el.dispatchEvent(type.startsWith('pointer') ? new win.PointerEvent(type, Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true, width: 1, height: 1, pressure: buttons ? 0.5 : 0 }, init)) : new win.MouseEvent(type, init)); } catch (e) { return null; }
+    KM.dirty = true; return el;
+  }
+  // trigger = finger on the screen: press, drag (map pan), release = tap
+  function kmInput(s, trig) {
+    const h = kmHit(s), down = pressed(s, 0);
+    if (h) { KM.cur = h; KM.seen = KM.f; }
+    const d = KM.drag;
+    if (!d) { if (trig && h) { const el = kmFire('pointerdown', h.x, h.y, 1); kmFire('mousedown', h.x, h.y, 1, el); KM.drag = { slot: s, x: h.x, y: h.y, sx: h.x, sy: h.y, moved: false }; if (App.audio && App.audio.beep) { try { App.audio.beep(); } catch (e) {} } } return; }
+    if (d.slot !== s) return;
+    if (down) {
+      if (h && (Math.abs(h.x - d.x) > 3 || Math.abs(h.y - d.y) > 3)) { kmFire('pointermove', h.x, h.y, 1); kmFire('mousemove', h.x, h.y, 1); d.x = h.x; d.y = h.y; if (Math.hypot(h.x - d.sx, h.y - d.sy) > 18) d.moved = true; }
+    } else {
+      const x = h ? h.x : d.x, y = h ? h.y : d.y, el = kmFire('pointerup', x, y, 0); kmFire('mouseup', x, y, 0, el);
+      if (!d.moved) kmFire('click', x, y, 0, el);
+      KM.drag = null;
+    }
+  }
+  // stick = scroll wheel for whatever scrollable area is under the pointer
+  function kmScroll(ay, dt) {
+    if (!KM.cur) return; let doc, win; try { const fr = App.kvr.frame(); doc = fr.contentDocument; win = fr.contentWindow; } catch (e) { return; }
+    for (let el = doc.elementFromPoint(KM.cur.x, KM.cur.y); el && el !== doc.documentElement; el = el.parentElement) {
+      const oy = win.getComputedStyle(el).overflowY;
+      if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 1) { el.scrollTop += ay * dt * 1100; KM.dirty = true; return; }
+    }
+  }
+  function kmTick(dt, scrollAxis) {
+    if (scrollAxis && KM.seen === KM.f) kmScroll(scrollAxis, dt);
+    const on = KM.seen === KM.f && KM.cur; kmCursor.visible = !!on;
+    if (on) kmCursor.position.set((KM.cur.x / 1920 - 0.5) * 1.6, (0.5 - KM.cur.y / 1080) * 0.9, 0.004);
+    if (!KM.busy && (KM.dirty || !KM.painted) && performance.now() - KM.last > 150) kmRefresh();
+  }
 
   // ---- per-frame input ----
   const DEAD = 0.18; let snapReady = true;
@@ -5704,13 +5846,14 @@ function setupVR(App) {
   const edge = (s, i) => { const now = pressed(s, i); const was = !!s.prev[i]; s.prev[i] = now; return now && !was; };
   const dz = v => Math.abs(v) < DEAD ? 0 : v;
 
-  function poll() {
+  function poll(dt) {
     if (!App.xrActive) return;
+    KM.f++;
     cam.getWorldDirection(v2);
     vr.headYaw = Math.atan2(-v2.x, -v2.z);
     vr.f = vr.s = 0; vr.run = false;
     if (App.state === 'smart') App.smart.turn(0);
-    let doInteract = false, hoverNow = -1, pick = false, cancel = false, svAdv = false, svExit = false, kHoverNow = null, kPick = null, kCancel = false;
+    let doInteract = false, hoverNow = -1, pick = false, cancel = false, svAdv = false, svExit = false, kHoverNow = null, kPick = null, kCancel = false, kvScroll = 0;
     for (const s of slots) {
       if (!s.input || !s.input.gamepad) continue;
       const gp = s.input.gamepad, ax = gp.axes;
@@ -5721,13 +5864,14 @@ function setupVR(App) {
         if (pressed(s, 3)) vr.run = true;
       } else if (s.hand === 'right') {
         if (App.state === 'smart') App.smart.turn(sx);                      // Smart View: right stick turns the street view on the kiosk screen
+        else if (App.state === 'kvr') { kvScroll = sy; }                    // kiosk: right stick scrolls the page under the pointer
         else if (Math.abs(sx) > 0.7) { if (snapReady) { P.yaw -= Math.sign(sx) * Math.PI / 6; snapReady = false; } }
         else if (Math.abs(sx) < 0.4) snapReady = true;
       }
       if (pressed(s, 1)) vr.run = true;                       // grip = run
       if (App.state === 'walk') { if (a || trig) doInteract = true; }
       else if (App.state === 'smart') { if (a || trig) svAdv = true; if (b) svExit = true; }
-      else if (App.state === 'kvr') { const h = kvrPointed(s); if (h) kHoverNow = h; if (trig && h) kPick = h; if (b) kCancel = true; }
+      else if (App.state === 'kvr') { if (KM.ok) { try { kmInput(s, trig); } catch (e) {} } else { const h = kvrPointed(s); if (h) kHoverNow = h; if (trig && h) kPick = h; } if (b) kCancel = true; }
       else if (App.state === 'lift') {
         const h = pointedButton(s); if (h >= 0) hoverNow = h;
         if (trig && h >= 0) pick = h; if (b) cancel = true;
@@ -5739,9 +5883,12 @@ function setupVR(App) {
     if (App.state === 'smart') { if (svExit) App.smart.exit(); else if (svAdv) App.smart.advance(); }
     if (App.state === 'kvr') {
       if (!kShown) showKvr();
-      const st = App.kvr.stores(); if (!st && performance.now() - kAskT > 1000) { kAskT = performance.now(); App.kvr.ask(); }
-      if ((kHoverNow && kHoverNow.key) !== (kHover && kHover.key)) { kHover = kHoverNow; kVer = -1; }
-      if (kVer !== kKey()) { kVer = kKey(); drawKvr(); }
+      if (KM.ok) { try { kmTick(dt || 0.016, kvScroll); } catch (e) {} }                       // real kiosk UI mirrored on the panel
+      else {                                                              // fallback: simplified store picker
+        const st = App.kvr.stores(); if (!st && performance.now() - kAskT > 1000) { kAskT = performance.now(); App.kvr.ask(); }
+        if ((kHoverNow && kHoverNow.key) !== (kHover && kHover.key)) { kHover = kHoverNow; kVer = -1; }
+        if (kVer !== kKey()) { kVer = kKey(); drawKvr(); }
+      }
       if (kCancel) App.kvr.close(); else if (kPick) { kPick.act(); }
     } else if (kShown) hideKvr();
     if (App.state === 'lift') {
@@ -5757,7 +5904,7 @@ function setupVR(App) {
       const near = document.getElementById('prompt').style.display === 'block';
       if (near) t = App.playerApi.kioskNear() ? 'Press A or trigger: kiosk Smart View' : 'Press A or trigger to use the lift';
     } else if (App.state === 'smart') t = App.smart.hud();
-    else if (App.state === 'kvr') t = 'Point at a store · trigger: choose · B: close';
+    else if (App.state === 'kvr') t = KM.ok ? 'Point at the screen · trigger: tap · right stick: scroll · B: close' : 'Point at a store · trigger: choose · B: close';
     setHud(t);
   }
   App.updatables.unshift({ update: poll });
