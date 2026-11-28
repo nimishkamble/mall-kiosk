@@ -4434,14 +4434,38 @@ function setupPlayer(App) {
     g.save(); g.translate(X(SV.px), Z(SV.pz)); g.rotate(-SV.yaw + Math.PI); g.fillStyle = '#fff'; g.beginPath(); g.moveTo(0, 8); g.lineTo(6, -6); g.lineTo(0, -2); g.lineTo(-6, -6); g.closePath(); g.fill(); g.restore();
     g.fillStyle = '#c9d6e6'; g.font = '600 12px system-ui, sans-serif'; g.textAlign = 'left'; g.textBaseline = 'alphabetic'; g.fillText(CFG.floorNames[sg.floor].toUpperCase(), 12, 18);
   }
-  // Quest: a small world-space menu opens at a kiosk (the touch UI cannot be shown in a headset); picking a store starts Smart View
+  // Quest: pressing A at a kiosk steps you up to it and shows the live touch UI on the kiosk's own glass (the page DOM cannot be shown in a headset, so it is mirrored into a texture); point + trigger to tap
   function openVrKiosk(k) {
     preloadKiosk(); vrK = k; vrStores = null; vrVer++; prompt.style.display = 'none';
-    pendingKiosk = kid(k); sendKiosk(); kvrAsk(); setState('kvr');
+    pendingKiosk = kid(k); sendKiosk(); kvrAsk(); vrKioskStand(k); setState('kvr');
   }
   function kvrAsk() { try { kioskFrame.contentWindow.postMessage({ smartList: true }, '*'); } catch (e) {} }
   function kvrPick(id) { try { kioskFrame.contentWindow.postMessage({ smartPick: id }, '*'); } catch (e) {} }
-  function closeVrKiosk() { if (App.state === 'kvr') { vrK = null; setState('walk'); } }
+  function closeVrKiosk() { if (App.state === 'kvr') { const k = vrK; vrK = null; if (k) vrKioskLeave(); setState('walk'); } }
+
+  // ---- VR: the kiosk UI lives ON the kiosk's own glass (no floating window) ----
+  // World pose of the 16:9 UI area of the glass of the kiosk being used: the very same quad the desktop overlay and Smart View lie on.
+  function kvrGlass() {
+    const k = vrK; if (!k) return null;
+    const c = kScreenPt(k, 0, 0), rx = kScreenPt(k, 0.5, 0).sub(kScreenPt(k, -0.5, 0)).normalize(), uy = kScreenPt(k, 0, 0.5).sub(kScreenPt(k, 0, -0.5)).normalize();
+    const nz = new THREE.Vector3().crossVectors(rx, uy).normalize();
+    const q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(rx, uy, nz));
+    return { pos: c.addScaledVector(nz, 0.004), quat: q, w: KS.W, h: KS.H };
+  }
+  // A touch screen is used standing in front of it. kioskNear() lets you press A from up to 2.1 m away, far too far to read a 0.93 m screen in a headset,
+  // so opening the kiosk steps you up to it: the rig is turned about your head to face the glass and moved so your head is KVR_STAND m in front of its centre.
+  const KVR_STAND = 0.7;
+  function vrKioskStand(k) {
+    const head = new THREE.Vector3(), wd = new THREE.Vector3(); cam.getWorldPosition(head); cam.getWorldDirection(wd);
+    const gc = kScreenPt(k, 0, 0), tx = gc.x + Math.sin(k.yaw) * KVR_STAND, tz = gc.z + Math.cos(k.yaw) * KVR_STAND;   // where the head should end up
+    const d = Math.hypot(wd.x, wd.z) > 0.3 ? angDiff(Math.atan2(-wd.x, -wd.z), k.yaw) : 0;                           // turn needed so the head faces the screen
+    const c = Math.cos(d), s = Math.sin(d), rx = P.x - head.x, rz = P.z - head.z;                                     // rig offset from the head
+    P.yaw += d;                                                                                                       // rotate the rig about the HEAD (the head itself does not move) ...
+    P.x = head.x + rx * c + rz * s + (tx - head.x);                                                                   // ... then carry the head to the spot in front of the glass
+    P.z = head.z - rx * s + rz * c + (tz - head.z);
+    velX = velZ = 0; applyCamera();
+  }
+  function vrKioskLeave() { resolveCircle(P, PLAYER.radius, rects()); applyCamera(); }                               // never walk off from inside the kiosk's footprint
 
   function checkInteractions(dt) {
     if (cooldown > 0) cooldown -= dt;
@@ -4509,7 +4533,7 @@ function setupPlayer(App) {
   App.playerApi = { update, interact, chooseLift, closeLift, liftNear, kioskNear, P };
   App.smart = { advance: svAdvance, exit: () => exitSmart('back'), hud: () => SV.hudVR, turn: v => { SV.turnIn = v; } };
   App.svRender = svRenderRT;
-  App.kvr = { stores: () => vrStores, ver: () => vrVer, ask: kvrAsk, pick: kvrPick, close: closeVrKiosk, frame: () => kioskFrame, ready: () => kioskReady };   // also handy for later stages / tests
+  App.kvr = { stores: () => vrStores, ver: () => vrVer, ask: kvrAsk, pick: kvrPick, close: closeVrKiosk, frame: () => kioskFrame, ready: () => kioskReady, glass: kvrGlass };   // also handy for later stages / tests
   setState('menu');
 }
 
@@ -5692,8 +5716,16 @@ function setupVR(App) {
     return kBtns.find(b => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || null;
   }
   function showKvr() {
-    cam.getWorldPosition(v1); cam.getWorldDirection(v2); v2.y = 0; v2.normalize();
-    kp.mesh.position.set(v1.x + v2.x * 1.5, v1.y - 0.05, v1.z + v2.z * 1.5); kp.mesh.lookAt(v1.x, kp.mesh.position.y, v1.z); kp.mesh.updateMatrixWorld(true);
+    const gl = App.kvr.glass && App.kvr.glass();
+    if (gl) {                                                              // on the kiosk's own glass, flush with the screen
+      kp.mesh.position.copy(gl.pos); kp.mesh.quaternion.copy(gl.quat); kp.mesh.scale.setScalar(gl.w / 1.6);   // 1920x1080 UI -> the glass's 16:9 UI area
+      kmCursor.scale.setScalar(0.55 * 1.25 / kp.mesh.scale.x);             // pointer dot keeps a sensible size on the smaller screen
+    } else {                                                               // safety net (no kiosk known): the old free-standing panel in front of you
+      cam.getWorldPosition(v1); cam.getWorldDirection(v2); v2.y = 0; v2.normalize();
+      kp.mesh.position.set(v1.x + v2.x * 1.5, v1.y - 0.05, v1.z + v2.z * 1.5); kp.mesh.lookAt(v1.x, kp.mesh.position.y, v1.z);
+      kp.mesh.scale.setScalar(1.25); kmCursor.scale.setScalar(1);
+    }
+    kp.mesh.updateMatrixWorld(true);
     kView = 'cats'; kCat = null; kHover = null; kVer = -1; kp.mesh.visible = true; kShown = true;
     KM.dirty = true; KM.drag = null; if (KM.ok && !KM.painted) kmLoading();
   }
@@ -5706,7 +5738,11 @@ function setupVR(App) {
   // so every screen, language, button and map behaves exactly as on the desktop. If the browser refuses to rasterise (tainted canvas etc.)
   // the old simplified menu above is used as a safety net (KM.ok = false).
   const KM = { ok: true, busy: false, dirty: true, last: 0, fails: 0, msg: '', svgCssP: null, imgs: new Map(), data: new Map(), cur: null, seen: -1, f: 0, drag: null, painted: false, sig: '', sigT: 0 };
-  kp.mesh.scale.setScalar(1.25);                                           // 2.0 m x 1.125 m: the 1920x1080 UI stays legible in the headset
+  // The panel is mounted ON the kiosk's own glass (pose + size come from App.kvr.glass() in showKvr): a real depth-tested surface flush with the screen,
+  // hidden by walls / the kiosk body like any other object. Unlit and not tone-mapped so the UI keeps its true colours (as on the desktop).
+  { const m = kp.mesh.material; m.transparent = false; m.alphaTest = 0.5; m.depthTest = true; m.depthWrite = true; m.toneMapped = false;
+    m.polygonOffset = true; m.polygonOffsetFactor = -2; m.polygonOffsetUnits = -2; m.needsUpdate = true; kp.mesh.renderOrder = 20; kp.mesh.frustumCulled = false; }
+  kp.mesh.scale.setScalar(0.58);
   try { kp.tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy()); } catch (e) {}
   const kmCursor = new THREE.Group();
   { const dot = new THREE.Mesh(new THREE.CircleGeometry(0.011, 24), new THREE.MeshBasicMaterial({ color: 0x000000, depthTest: false, transparent: true, fog: false }));
@@ -5908,7 +5944,7 @@ function setupVR(App) {
       const near = document.getElementById('prompt').style.display === 'block';
       if (near) t = App.playerApi.kioskNear() ? 'Press A or trigger: kiosk Smart View' : 'Press A or trigger to use the lift';
     } else if (App.state === 'smart') t = App.smart.hud();
-    else if (App.state === 'kvr') t = KM.ok ? 'Point at the screen · trigger: tap · right stick: scroll · B: close' : 'Point at a store · trigger: choose · B: close · (simplified menu: kiosk mirror unavailable)';
+    else if (App.state === 'kvr') t = KM.ok ? 'Point at the kiosk screen · trigger: tap · right stick: scroll · B: close' : 'Point at a store · trigger: choose · B: close · (simplified menu: kiosk mirror unavailable)';
     setHud(t);
   }
   App.updatables.unshift({ update: poll });
